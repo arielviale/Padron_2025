@@ -1,259 +1,239 @@
-import { GoogleGenAI, Type, HarmCategory, HarmBlockThreshold } from "@google/genai";
+
+import { GoogleGenAI } from "@google/genai";
 import { PDFDocument } from 'pdf-lib';
-import { VoterRecord } from "../types";
+import { VoterRecord, AiProvider } from '../types';
+import * as pdfjsProxy from 'pdfjs-dist';
 
-const MODEL_NAME = "gemini-2.5-flash";
+// Handle esm.sh default export behavior for PDF.js
+// The library might be on the .default property depending on the environment
+const pdfjsLib = (pdfjsProxy as any).default || pdfjsProxy;
 
-const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+// Initialize PDF.js worker
+if (pdfjsLib.GlobalWorkerOptions) {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://esm.sh/pdfjs-dist@3.11.174/build/pdf.worker.min.mjs';
+}
 
-// Helper to handle rate limits with exponential backoff
-const generateWithRetry = async (ai: GoogleGenAI, params: any, retries = 0): Promise<any> => {
-  try {
-    return await ai.models.generateContent(params);
-  } catch (error: any) {
-    // Check for rate limit errors (429 or RESOURCE_EXHAUSTED)
-    const isRateLimit = 
-      error.status === 429 || 
-      error.code === 429 || 
-      error.error?.code === 429 || 
-      error.error?.status === "RESOURCE_EXHAUSTED" ||
-      (error.message && error.message.includes("429")) || 
-      (error.message && error.message.includes("RESOURCE_EXHAUSTED")) ||
-      (error.statusText && error.statusText.includes("RESOURCE_EXHAUSTED"));
+const CHUNK_PAGES = 1; // Process 1 page at a time
 
-    if (isRateLimit && retries < 10) {
-      // Exponential backoff with higher base for 15 RPM limits
-      // 4s, 6s, 9s, 13.5s, 20s, 30s...
-      const backoffTime = 4000 * Math.pow(1.5, retries) + (Math.random() * 2000); 
-      console.warn(`Gemini Rate Limit Hit (429). Pausing for ${Math.round(backoffTime/1000)}s before retry ${retries + 1}...`);
-      await wait(backoffTime);
-      return generateWithRetry(ai, params, retries + 1);
-    }
-    throw error;
+// Helper: Base64 to Uint8Array
+function base64ToUint8Array(base64: string): Uint8Array {
+  const binaryString = atob(base64);
+  const len = binaryString.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
   }
-};
+  return bytes;
+}
 
-// Internal function to process a single chunk
-const extractDataFromChunk = async (
-  apiKey: string,
-  base64Pdf: string,
-  mimeType: string = "application/pdf"
-): Promise<VoterRecord[]> => {
-  const ai = new GoogleGenAI({ apiKey });
+// Helper: Sleep
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-  const prompt = `
-    Analyze the provided document (Padron Electoral/Electoral Roll).
-    Extract ALL voter records visible.
+// Helper: Convert PDF Base64 to Image Base64 (JPEG) using Canvas
+// This is needed for OpenAI which doesn't support PDF upload in Chat Completions Vision
+async function pdfBase64ToImageBase64(pdfBase64: string): Promise<string> {
+    try {
+        const pdfData = base64ToUint8Array(pdfBase64);
+        const loadingTask = pdfjsLib.getDocument({ data: pdfData });
+        const pdf = await loadingTask.promise;
+        const page = await pdf.getPage(1); // We assume chunk is 1 page
+        
+        // Scale 2.0 for better OCR resolution
+        const viewport = page.getViewport({ scale: 2.0 });
+        
+        const canvas = document.createElement('canvas');
+        canvas.width = viewport.width;
+        canvas.height = viewport.height;
+        const ctx = canvas.getContext('2d');
+        
+        if (!ctx) throw new Error('Could not get canvas context');
+        
+        await page.render({ canvasContext: ctx, viewport }).promise;
+        
+        // Return JPEG base64 (without prefix for consistency in some APIs, but generic use usually needs it)
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+        return dataUrl.split(',')[1];
+    } catch (e) {
+        console.error("PDF to Image conversion failed:", e);
+        throw new Error("Failed to render PDF page for OCR");
+    }
+}
+
+// --- GEMINI IMPLEMENTATION ---
+
+async function generateWithGemini(apiKey: string, prompt: string, pdfBase64: string, maxRetries = 5): Promise<string> {
+    const ai = new GoogleGenAI({ apiKey });
+    let attempt = 0;
+    while (attempt < maxRetries) {
+        try {
+             const response = await ai.models.generateContent({
+                model: 'gemini-2.5-flash',
+                contents: {
+                    parts: [
+                        { inlineData: { mimeType: 'application/pdf', data: pdfBase64 } },
+                        { text: prompt }
+                    ]
+                }
+            });
+            return response.text || '';
+        } catch (error: any) {
+            attempt++;
+            const isRateLimit = error.status === 429 || error.code === 429 || (error.message && error.message.includes('429')) || (error.message && error.message.includes('quota'));
+            if (isRateLimit && attempt < maxRetries) {
+                const delay = Math.pow(2, attempt) * 2000 + Math.random() * 1000;
+                console.warn(`Gemini 429. Retry ${attempt}/${maxRetries} in ${Math.round(delay/1000)}s...`);
+                await sleep(delay);
+                continue;
+            }
+            throw error;
+        }
+    }
+    throw new Error('Max retries exceeded for Gemini API');
+}
+
+// --- OPENAI IMPLEMENTATION ---
+
+async function generateWithOpenAI(apiKey: string, prompt: string, pdfBase64: string): Promise<string> {
+    // 1. Convert PDF Page to Image
+    const imageBase64 = await pdfBase64ToImageBase64(pdfBase64);
     
-    Fields:
-    - Order Number (NRO. ORDEN)
-    - Full Name (LASTNAME, FIRSTNAME)
-    - Address
-    - ID Type (DOC/Type)
-    - ID Number (DOC/Number)
-    - Birth Year
-    - Voted (Boolean: true if "VOTÓ" or signature present, else false)
-
-    Return a JSON array. Output strictly minified JSON. Do not use Markdown code blocks.
-  `;
-
-  try {
-    const response = await generateWithRetry(ai, {
-      model: MODEL_NAME,
-      contents: [
-        {
-          role: "user",
-          parts: [
-            {
-              inlineData: {
-                mimeType: mimeType,
-                data: base64Pdf,
-              },
+    // 2. Call OpenAI API
+    try {
+        const response = await fetch('https://api.openai.com/v1/chat/completions', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${apiKey}`
             },
-            {
-              text: prompt,
-            },
-          ],
-        },
-      ],
-      config: {
-        responseMimeType: "application/json",
-        maxOutputTokens: 8192,
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              orderNumber: { type: Type.STRING },
-              fullName: { type: Type.STRING },
-              address: { type: Type.STRING },
-              idType: { type: Type.STRING },
-              idNumber: { type: Type.STRING },
-              birthYear: { type: Type.STRING },
-              voted: { type: Type.BOOLEAN },
-            },
-            required: ["orderNumber", "fullName", "address", "idNumber", "birthYear", "voted"],
-          },
-        },
-        safetySettings: [
-          {
-            category: HarmCategory.HARM_CATEGORY_HATE_SPEECH,
-            threshold: HarmBlockThreshold.BLOCK_NONE,
-          },
-          {
-            category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
-            threshold: HarmBlockThreshold.BLOCK_NONE,
-          },
-          {
-            category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
-            threshold: HarmBlockThreshold.BLOCK_NONE,
-          },
-          {
-            category: HarmCategory.HARM_CATEGORY_HARASSMENT,
-            threshold: HarmBlockThreshold.BLOCK_NONE,
-          },
-          {
-            category: HarmCategory.HARM_CATEGORY_CIVIC_INTEGRITY,
-            threshold: HarmBlockThreshold.BLOCK_NONE,
-          }
-        ],
-      },
-    });
+            body: JSON.stringify({
+                model: "gpt-4o", // Strong model for OCR
+                messages: [
+                    {
+                        role: "user",
+                        content: [
+                            { type: "text", text: prompt + " Return valid JSON." },
+                            { 
+                                type: "image_url", 
+                                image_url: { 
+                                    url: `data:image/jpeg;base64,${imageBase64}`,
+                                    detail: "high"
+                                } 
+                            }
+                        ]
+                    }
+                ],
+                response_format: { type: "json_object" },
+                max_tokens: 4096
+            })
+        });
 
-    // 1. Try to get text from standard property
-    let cleanText = response.text ? response.text.trim() : "";
+        if (!response.ok) {
+            const err = await response.json();
+            throw new Error(`OpenAI Error: ${err.error?.message || response.statusText}`);
+        }
 
-    // 2. Fallback: Try to extract from candidates if .text is missing
-    if (!cleanText && response.candidates?.[0]?.content?.parts) {
-      cleanText = response.candidates[0].content.parts
-        .map((p: any) => p.text || "")
-        .join("")
-        .trim();
+        const data = await response.json();
+        return data.choices[0].message.content || '';
+    } catch (e) {
+        console.error("OpenAI API call failed", e);
+        throw e;
     }
+}
 
-    if (cleanText) {
-      // Remove markdown code blocks
-      if (cleanText.startsWith("```json")) {
-        cleanText = cleanText.replace(/^```json/, "").replace(/```$/, "");
-      } else if (cleanText.startsWith("```")) {
-        cleanText = cleanText.replace(/^```/, "").replace(/```$/, "");
-      }
-      
-      try {
-        const records: VoterRecord[] = JSON.parse(cleanText);
-        return records;
-      } catch (parseError) {
-        console.warn("JSON Parse Error (First Attempt):", parseError);
-        
-        // Attempt to repair truncated JSON
-        const lastObjectSeparator = cleanText.lastIndexOf("},");
-        
-        if (lastObjectSeparator !== -1) {
-             const salvagedJson = cleanText.substring(0, lastObjectSeparator + 1) + "]";
-             try {
-                 const salvagedRecords: VoterRecord[] = JSON.parse(salvagedJson);
-                 console.log(`Recovered ${salvagedRecords.length} records from truncated response.`);
-                 return salvagedRecords;
-             } catch (repairError) {
-                 console.error("Repair failed:", repairError);
-             }
-        }
-        
-        if (cleanText.trim().endsWith("}")) {
-            try {
-                return JSON.parse(cleanText + "]");
-            } catch (e) {}
-        }
+// --- MAIN EXTRACTION ---
 
-        const startBracket = cleanText.indexOf("[");
-        if (startBracket !== -1 && lastObjectSeparator !== -1 && lastObjectSeparator > startBracket) {
-             const subJson = cleanText.substring(startBracket, lastObjectSeparator + 1) + "]";
-             try {
-                return JSON.parse(subJson);
-             } catch(e) {}
-        }
-        
-        console.warn("Falling back to Regex extraction due to JSON failure");
-        throw new Error("The extracted data is incomplete or malformed.");
-      }
-    }
+async function extractDataFromChunk(
+    apiKey: string, 
+    provider: AiProvider, 
+    chunkBase64: string
+): Promise<VoterRecord[]> {
     
-    // Check for finish reasons
-    const candidate = response.candidates?.[0];
-    if (candidate && candidate.finishReason === "MAX_TOKENS") {
-        throw new Error("Document chunk too large (Max Tokens Reached).");
-    }
+    // Strict JSON prompt
+    const prompt = `You are a strict data extraction engine. 
+    Extract all voter records from this electoral roll page.
+    Return ONLY a raw JSON array. No markdown formatting, no backticks, no introduction.
+    
+    Each object in the array must have these exact keys:
+    - orderNumber: string (The sequence number usually on the left)
+    - fullName: string (Last Name, First Name)
+    - address: string (Full address including number)
+    - idType: string (DNI, LE, LC, etc)
+    - idNumber: string (The identity document number)
+    - birthYear: string (Year of birth or "Clase")
+    - voted: boolean (false by default)
 
-    if (candidate && candidate.finishReason !== "STOP") {
-       throw new Error(`Gemini finished with reason: ${candidate.finishReason}.`);
-    }
+    If the page contains no voter records, return [].
+    Clean up any OCR noise. Ensure idNumber only contains digits.`;
 
-    throw new Error("No data returned from Gemini for this chunk.");
-  } catch (error: any) {
-    console.error("Gemini Chunk Extraction Error:", error);
-    throw error;
-  }
-};
+    try {
+        let text = '';
+        if (provider === 'OPENAI') {
+            text = await generateWithOpenAI(apiKey, prompt, chunkBase64);
+        } else {
+            text = await generateWithGemini(apiKey, prompt, chunkBase64);
+        }
+        
+        const cleanText = text.replace(/```json/g, '').replace(/```/g, '').trim();
+        if (!cleanText.startsWith('[') && !cleanText.endsWith(']')) {
+            const match = cleanText.match(/\[.*\]/s);
+            if (match) return JSON.parse(match[0]);
+             // Try parsing as object if it returned a wrapper like { "records": [...] }
+            if (cleanText.startsWith('{')) {
+                const obj = JSON.parse(cleanText);
+                return Array.isArray(obj.records) ? obj.records : (Array.isArray(obj.data) ? obj.data : []);
+            }
+            return [];
+        }
+        return JSON.parse(cleanText);
+    } catch (e) {
+        console.error("Chunk extraction error", e);
+        return [];
+    }
+}
 
 export const extractDataFromPdf = async (
   apiKey: string,
   base64Pdf: string,
+  provider: AiProvider = 'GEMINI',
   onProgress?: (current: number, total: number) => void
 ): Promise<VoterRecord[]> => {
   try {
-    // Load the PDF Document
-    const pdfDoc = await PDFDocument.load(base64Pdf);
+    const pdfBytes = base64ToUint8Array(base64Pdf);
+    const pdfDoc = await PDFDocument.load(pdfBytes);
     const totalPages = pdfDoc.getPageCount();
     
-    // Config: How many pages per request?
-    // 2 pages is safe for Flash to avoid output token limits (8k) on dense lists
-    const CHUNK_SIZE = 2; 
-    let allRecords: VoterRecord[] = [];
-    
-    console.log(`Starting extraction: ${totalPages} pages total.`);
+    const chunkPages = CHUNK_PAGES; 
+    const allRecords: VoterRecord[] = [];
 
-    for (let i = 0; i < totalPages; i += CHUNK_SIZE) {
-      const startPage = i + 1;
-      const endPage = Math.min(i + CHUNK_SIZE, totalPages);
-      
-      // RATE LIMITING DELAY
-      // Gemini Free Tier often has ~15 RPM limits. 
-      // We enforce a generous delay between chunks.
-      if (i > 0) {
-          await wait(6000); 
-      }
+    for (let i = 0; i < totalPages; i += chunkPages) {
+      const start = i;
+      const end = Math.min(i + chunkPages - 1, totalPages - 1);
 
-      if (onProgress) {
-        onProgress(endPage, totalPages);
-      }
+      if (onProgress) onProgress(end + 1, totalPages);
 
-      // Create a new document for the chunk
       const newPdf = await PDFDocument.create();
-      // copyPages indices are 0-based
-      const pageIndices = Array.from({ length: endPage - i }, (_, k) => i + k);
-      const copiedPages = await newPdf.copyPages(pdfDoc, pageIndices);
-      copiedPages.forEach((page) => newPdf.addPage(page));
-      
-      const pdfBytes = await newPdf.saveAsBase64();
-      
+      const pageIndices = Array.from({ length: end - start + 1 }, (_, k) => start + k);
+      const copied = await newPdf.copyPages(pdfDoc, pageIndices);
+      copied.forEach(p => newPdf.addPage(p));
+      const chunkBase64 = await newPdf.saveAsBase64({ dataUri: false });
+
       try {
-        console.log(`Processing chunk: pages ${startPage}-${endPage}`);
-        const chunkRecords = await extractDataFromChunk(apiKey, pdfBytes);
-        allRecords = [...allRecords, ...chunkRecords];
-      } catch (chunkError) {
-        console.error(`Error processing pages ${startPage}-${endPage}:`, chunkError);
-        // We continue processing other chunks even if one fails, to salvage as much data as possible
+        const records = await extractDataFromChunk(apiKey, provider, chunkBase64);
+        if (Array.isArray(records) && records.length > 0) allRecords.push(...records);
+      } catch (chunkErr) {
+        console.error(`Chunk ${start+1}-${end+1} failed:`, chunkErr);
+      }
+
+      // Delay to be polite to APIs (Gemini needs more, OpenAI less but good practice)
+      if (i + chunkPages < totalPages) {
+        await sleep(provider === 'GEMINI' ? 4000 : 1000);
       }
     }
 
-    if (allRecords.length === 0 && totalPages > 0) {
-      throw new Error("Failed to extract any records from the document.");
-    }
-
+    if (allRecords.length === 0) throw new Error('No records extracted from PDF');
     return allRecords;
-
-  } catch (error: any) {
-    console.error("PDF Processing Error:", error);
-    throw new Error(error.message || "Failed to process PDF document.");
+  } catch (err: any) {
+    console.error('PDF Processing Error', err);
+    throw err;
   }
 };

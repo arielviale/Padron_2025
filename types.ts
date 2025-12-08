@@ -28,3 +28,5 @@ export interface ProcessingError {
   message: string;
   details?: string;
 }
+
+export type AiProvider = 'GEMINI' | 'OPENAI';

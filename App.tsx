@@ -1,8 +1,9 @@
+
 import React, { useState, useEffect } from 'react';
-import { Upload, AlertCircle, Loader2, Database, ShieldCheck, Trash2, Plus, FileSpreadsheet, Cloud, CloudOff, RefreshCw, Terminal, X, Copy, Check } from 'lucide-react';
+import { Upload, AlertCircle, Loader2, Database, ShieldCheck, Trash2, Plus, FileSpreadsheet, Cloud, CloudOff, RefreshCw, Terminal, X, Copy, Check, Settings2 } from 'lucide-react';
 import { extractDataFromPdf } from './services/geminiService';
 import { parseCsvFile } from './services/csvService';
-import { VoterRecord, AppState, ProcessingError, ExtractionStats } from './types';
+import { VoterRecord, AppState, ProcessingError, ExtractionStats, AiProvider } from './types';
 import { StatsOverview } from './components/StatsOverview';
 import { DataTable } from './components/DataTable';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
@@ -37,6 +38,8 @@ create policy "Public Access" on public.padron_records
 const App: React.FC = () => {
   // Credentials State
   const [apiKey, setApiKey] = useState<string>('');
+  const [provider, setProvider] = useState<AiProvider>('GEMINI');
+  
   const [sbUrl, setSbUrl] = useState<string>('');
   const [sbKey, setSbKey] = useState<string>('');
   const [hasCredentials, setHasCredentials] = useState(false);
@@ -82,6 +85,7 @@ const App: React.FC = () => {
     if (savedCreds) {
         const c = JSON.parse(savedCreds);
         if (c.apiKey) setApiKey(c.apiKey);
+        if (c.provider) setProvider(c.provider);
         if (c.sbUrl) setSbUrl(c.sbUrl);
         if (c.sbKey) setSbKey(c.sbKey);
     }
@@ -111,8 +115,8 @@ const App: React.FC = () => {
     e.preventDefault();
     if (apiKey.trim().length > 5) {
       setHasCredentials(true);
-      // Save to local storage for convenience (excluding sensitive API key in prod usually, but useful here)
-      localStorage.setItem('padron_creds', JSON.stringify({ apiKey, sbUrl, sbKey }));
+      // Save to local storage for convenience
+      localStorage.setItem('padron_creds', JSON.stringify({ apiKey, provider, sbUrl, sbKey }));
     }
   };
 
@@ -186,14 +190,12 @@ const App: React.FC = () => {
       setError(null);
       
       try {
-          // 1. Filter out records without ID to prevent DB errors
+          // 1. Filter out records without ID
           const validRecords = recordsToUpload.filter(r => r.idNumber && r.idNumber.length > 3);
 
           // 2. Deduplicate records within this batch
-          // If the CSV/PDF has the same ID twice, Supabase will throw "ON CONFLICT DO UPDATE command cannot affect row a second time"
           const uniqueBatch = new Map();
           validRecords.forEach(r => {
-              // Using normalized key to be safe, though idNumber usually suffices
               const key = r.idNumber.trim(); 
               if (!uniqueBatch.has(key)) {
                   uniqueBatch.set(key, r);
@@ -222,11 +224,10 @@ const App: React.FC = () => {
           const { error } = await supabaseClient.from('padron_records').upsert(rows, { onConflict: 'id_number' });
           
           if (error) {
-            // Broad check for missing table errors including schema cache
             if (
                 error.message.includes('does not exist') || 
                 error.message.includes('schema cache') ||
-                error.code === '42P01' // Postgres code for undefined table
+                error.code === '42P01' 
             ) {
                 setShowSqlHelp(true);
                 throw new Error("Tabla 'padron_records' no encontrada en Supabase. Ver solución SQL.");
@@ -242,7 +243,6 @@ const App: React.FC = () => {
       }
   };
 
-  // Helper for the manual sync button
   const handleManualSync = () => {
       if (records.length === 0) return;
       uploadToSupabase(records);
@@ -283,7 +283,8 @@ const App: React.FC = () => {
                 reader.onerror = reject;
                 reader.readAsDataURL(file);
             });
-            newRecords = await extractDataFromPdf(apiKey, base64String);
+            // PASS PROVIDER HERE
+            newRecords = await extractDataFromPdf(apiKey, base64String, provider);
         }
 
         if (newRecords.length > 0) {
@@ -303,11 +304,12 @@ const App: React.FC = () => {
         setError({ message: `Error en archivo: ${file.name}`, details: err.message });
         processingSuccess = false;
       } finally {
-        // Always advance queue, even on error
-        // DELAY STRATEGY FOR RATE LIMITS (15 RPM -> 4s per req)
-        // If success: wait 6s to be safe.
-        // If error: wait 12s to let quota refill.
-        const delay = processingSuccess ? 6000 : 12000;
+        // DELAY STRATEGY FOR RATE LIMITS
+        // If Gemini: 4s/12s. If OpenAI: 1s/2s (mostly fast).
+        let successDelay = provider === 'GEMINI' ? 4000 : 1000;
+        let errorDelay = provider === 'GEMINI' ? 12000 : 2000;
+        
+        const delay = processingSuccess ? successDelay : errorDelay;
         await new Promise(resolve => setTimeout(resolve, delay));
         
         setProcessedFilesCount(prev => prev + 1);
@@ -315,7 +317,7 @@ const App: React.FC = () => {
       }
     };
     processNextInQueue();
-  }, [processingQueue, apiKey, supabaseClient]); 
+  }, [processingQueue, apiKey, provider, supabaseClient]); 
 
   const handleFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
     const files = event.target.files;
@@ -413,13 +415,41 @@ const App: React.FC = () => {
                   <ShieldCheck className="w-8 h-8 text-blue-600" />
                 </div>
                 <h2 className="text-2xl font-bold text-slate-900">Configuración</h2>
-                <p className="text-slate-500 mt-2 text-sm">Ingrese sus credenciales para iniciar.</p>
+                <p className="text-slate-500 mt-2 text-sm">Seleccione el proveedor e ingrese la API Key.</p>
               </div>
               <form onSubmit={handleCredentialsSubmit} className="space-y-4">
+                
+                {/* PROVIDER SELECTOR */}
                 <div>
-                    <label className="text-xs font-bold text-slate-700 uppercase">Gemini API Key *</label>
+                     <label className="text-xs font-bold text-slate-700 uppercase flex items-center gap-2 mb-1">
+                        <Settings2 className="w-3 h-3" /> Proveedor de IA
+                     </label>
+                     <div className="grid grid-cols-2 gap-2">
+                        <button type="button" 
+                            onClick={() => setProvider('GEMINI')}
+                            className={`px-4 py-2 text-sm font-medium rounded-lg border transition-all ${provider === 'GEMINI' ? 'bg-blue-50 border-blue-500 text-blue-700 ring-1 ring-blue-500' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'}`}
+                        >
+                            Google Gemini
+                        </button>
+                        <button type="button" 
+                            onClick={() => setProvider('OPENAI')}
+                            className={`px-4 py-2 text-sm font-medium rounded-lg border transition-all ${provider === 'OPENAI' ? 'bg-teal-50 border-teal-500 text-teal-700 ring-1 ring-teal-500' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'}`}
+                        >
+                            OpenAI
+                        </button>
+                     </div>
+                </div>
+
+                <div>
+                    <label className="text-xs font-bold text-slate-700 uppercase">
+                        {provider === 'GEMINI' ? 'Gemini API Key' : 'OpenAI API Key'} *
+                    </label>
                     <input type="password" required className="w-full px-4 py-2 mt-1 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 outline-none"
-                        value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="Ej: AIzaSy..." />
+                        value={apiKey} onChange={(e) => setApiKey(e.target.value)} 
+                        placeholder={provider === 'GEMINI' ? "Ej: AIzaSy..." : "Ej: sk-proj-..."} />
+                    {provider === 'OPENAI' && (
+                        <p className="text-[10px] text-slate-400 mt-1">Se usará el modelo GPT-4o para mejor OCR.</p>
+                    )}
                 </div>
                 
                 <div className="pt-2 border-t border-slate-100">
@@ -451,7 +481,10 @@ const App: React.FC = () => {
               <div className="flex flex-col items-center justify-center min-h-[50vh] animate-fade-in-up">
                 <div className="w-full max-w-2xl text-center space-y-6">
                   <h1 className="text-4xl font-bold text-slate-900 tracking-tight">Carga de Datos</h1>
-                  <p className="text-lg text-slate-500">Arrastre archivos PDF del padrón o CSV para comenzar.</p>
+                  <p className="text-lg text-slate-500">
+                      Procesando con <span className="font-bold text-slate-700">{provider === 'GEMINI' ? 'Gemini 2.5 Flash' : 'OpenAI GPT-4o'}</span>.
+                      <br/>Arrastre archivos PDF del padrón o CSV.
+                  </p>
                   
                   <div className="mt-8 relative group max-w-lg mx-auto">
                     <div className="absolute -inset-1 bg-gradient-to-r from-blue-600 to-emerald-600 rounded-2xl blur opacity-25 group-hover:opacity-40 transition duration-200"></div>
@@ -471,6 +504,7 @@ const App: React.FC = () => {
               <div className="flex flex-col items-center justify-center min-h-[50vh]">
                 <Loader2 className="w-16 h-16 text-blue-600 animate-spin mb-6" />
                 <h3 className="text-xl font-bold text-slate-900">Procesando {processedFilesCount + 1} de {totalFilesToProcess}</h3>
+                <p className="text-sm text-slate-500 mt-2">Usando {provider}...</p>
                 <div className="mt-4 w-64 h-2 bg-slate-200 rounded-full overflow-hidden">
                     <div className="h-full bg-blue-600 transition-all duration-300" style={{ width: `${batchProgress}%` }}></div>
                 </div>

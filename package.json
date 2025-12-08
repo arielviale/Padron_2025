@@ -16,7 +16,8 @@
     "lucide-react": "^0.556.0",
     "pdf-lib": "1.17.1",
     "@supabase/supabase-js": "2.43.4",
-    "papaparse": "5.4.1"
+    "papaparse": "5.4.1",
+    "pdfjs-dist": "3.11.174"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",
