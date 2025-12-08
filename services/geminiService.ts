@@ -4,6 +4,35 @@ import { VoterRecord } from "../types";
 
 const MODEL_NAME = "gemini-2.5-flash";
 
+const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+// Helper to handle rate limits with exponential backoff
+const generateWithRetry = async (ai: GoogleGenAI, params: any, retries = 0): Promise<any> => {
+  try {
+    return await ai.models.generateContent(params);
+  } catch (error: any) {
+    // Check for rate limit errors (429 or RESOURCE_EXHAUSTED)
+    const isRateLimit = 
+      error.status === 429 || 
+      error.code === 429 || 
+      error.error?.code === 429 || 
+      error.error?.status === "RESOURCE_EXHAUSTED" ||
+      (error.message && error.message.includes("429")) || 
+      (error.message && error.message.includes("RESOURCE_EXHAUSTED")) ||
+      (error.statusText && error.statusText.includes("RESOURCE_EXHAUSTED"));
+
+    if (isRateLimit && retries < 10) {
+      // Exponential backoff with higher base for 15 RPM limits
+      // 4s, 6s, 9s, 13.5s, 20s, 30s...
+      const backoffTime = 4000 * Math.pow(1.5, retries) + (Math.random() * 2000); 
+      console.warn(`Gemini Rate Limit Hit (429). Pausing for ${Math.round(backoffTime/1000)}s before retry ${retries + 1}...`);
+      await wait(backoffTime);
+      return generateWithRetry(ai, params, retries + 1);
+    }
+    throw error;
+  }
+};
+
 // Internal function to process a single chunk
 const extractDataFromChunk = async (
   apiKey: string,
@@ -29,7 +58,7 @@ const extractDataFromChunk = async (
   `;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await generateWithRetry(ai, {
       model: MODEL_NAME,
       contents: [
         {
@@ -144,10 +173,7 @@ const extractDataFromChunk = async (
              } catch(e) {}
         }
         
-        // Use regex fallback if JSON fails completely
         console.warn("Falling back to Regex extraction due to JSON failure");
-        // Simple regex fallback could go here if needed, but JSON repair is usually sufficient
-        
         throw new Error("The extracted data is incomplete or malformed.");
       }
     }
@@ -190,6 +216,13 @@ export const extractDataFromPdf = async (
       const startPage = i + 1;
       const endPage = Math.min(i + CHUNK_SIZE, totalPages);
       
+      // RATE LIMITING DELAY
+      // Gemini Free Tier often has ~15 RPM limits. 
+      // We enforce a generous delay between chunks.
+      if (i > 0) {
+          await wait(6000); 
+      }
+
       if (onProgress) {
         onProgress(endPage, totalPages);
       }
