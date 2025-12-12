@@ -1,16 +1,15 @@
 
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, HarmCategory, HarmBlockThreshold } from "@google/genai";
 import { PDFDocument } from 'pdf-lib';
 import { VoterRecord, AiProvider } from '../types';
 import * as pdfjsProxy from 'pdfjs-dist';
 
 // Handle esm.sh default export behavior for PDF.js
-// The library might be on the .default property depending on the environment
 const pdfjsLib = (pdfjsProxy as any).default || pdfjsProxy;
 
-// Initialize PDF.js worker
+// Initialize PDF.js worker with a reliable CDN
 if (pdfjsLib.GlobalWorkerOptions) {
-    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://esm.sh/pdfjs-dist@3.11.174/build/pdf.worker.min.mjs';
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
 }
 
 const CHUNK_PAGES = 1; // Process 1 page at a time
@@ -30,7 +29,6 @@ function base64ToUint8Array(base64: string): Uint8Array {
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 // Helper: Convert PDF Base64 to Image Base64 (JPEG) using Canvas
-// This is needed for OpenAI which doesn't support PDF upload in Chat Completions Vision
 async function pdfBase64ToImageBase64(pdfBase64: string): Promise<string> {
     try {
         const pdfData = base64ToUint8Array(pdfBase64);
@@ -50,19 +48,73 @@ async function pdfBase64ToImageBase64(pdfBase64: string): Promise<string> {
         
         await page.render({ canvasContext: ctx, viewport }).promise;
         
-        // Return JPEG base64 (without prefix for consistency in some APIs, but generic use usually needs it)
+        // Return JPEG base64
         const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
         return dataUrl.split(',')[1];
     } catch (e) {
         console.error("PDF to Image conversion failed:", e);
-        throw new Error("Failed to render PDF page for OCR");
+        throw new Error("Failed to render PDF page for OCR. Ensure your browser supports PDF.js.");
     }
+}
+
+// Helper: Extract Text from PDF Base64 (for Text-only models like Perplexity)
+async function pdfBase64ToText(pdfBase64: string): Promise<string> {
+    try {
+        const pdfData = base64ToUint8Array(pdfBase64);
+        const loadingTask = pdfjsLib.getDocument({ data: pdfData });
+        const pdf = await loadingTask.promise;
+        const page = await pdf.getPage(1); 
+        const textContent = await page.getTextContent();
+        return textContent.items.map((item: any) => item.str).join(' ');
+    } catch (e) {
+        console.warn("PDF Text extraction failed:", e);
+        return "";
+    }
+}
+
+// Helper: Advanced JSON Cleaning and Repair
+function cleanAndRepairJson(text: string): string {
+    if (!text) return '[]';
+    
+    // 1. Remove Markdown code blocks
+    let cleaned = text.replace(/```json/gi, '').replace(/```/g, '').trim();
+
+    // 2. Extract Array if it's buried in text
+    // Look for the first '[' and the last ']'
+    const start = cleaned.indexOf('[');
+    const end = cleaned.lastIndexOf(']');
+    
+    if (start !== -1 && end !== -1) {
+        cleaned = cleaned.substring(start, end + 1);
+    } else {
+        // Fallback: If it looks like a single object not in array, wrap it
+        if (cleaned.trim().startsWith('{') && cleaned.trim().endsWith('}')) {
+            cleaned = `[${cleaned}]`;
+        }
+    }
+
+    // 3. Bruteforce Repairs for common LLM JSON syntax errors
+    
+    // Fix: Missing comma between objects e.g. } { or }  { -> }, {
+    cleaned = cleaned.replace(/}\s*\{/g, '}, {');
+    
+    // Fix: Trailing commas in array e.g. , ] -> ]
+    cleaned = cleaned.replace(/,\s*\]/g, ']');
+    
+    // Fix: Trailing commas in object e.g. , } -> }
+    cleaned = cleaned.replace(/,\s*\}/g, '}');
+
+    // Fix: Quote issues (sometimes uses single quotes) - risky but helpful for strict JSON
+    // cleaned = cleaned.replace(/'/g, '"'); 
+
+    return cleaned;
 }
 
 // --- GEMINI IMPLEMENTATION ---
 
-async function generateWithGemini(apiKey: string, prompt: string, pdfBase64: string, maxRetries = 5): Promise<string> {
-    const ai = new GoogleGenAI({ apiKey });
+async function generateWithGemini(prompt: string, pdfBase64: string, maxRetries = 5): Promise<string> {
+    // Guidelines: Always use process.env.API_KEY directly
+    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
     let attempt = 0;
     while (attempt < maxRetries) {
         try {
@@ -73,16 +125,47 @@ async function generateWithGemini(apiKey: string, prompt: string, pdfBase64: str
                         { inlineData: { mimeType: 'application/pdf', data: pdfBase64 } },
                         { text: prompt }
                     ]
+                },
+                config: {
+                    // Disable safety settings to ensure PII (names/IDs) in public rolls aren't blocked
+                    safetySettings: [
+                        { category: HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold: HarmBlockThreshold.BLOCK_NONE },
+                        { category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold: HarmBlockThreshold.BLOCK_NONE },
+                        { category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold: HarmBlockThreshold.BLOCK_NONE },
+                        { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_NONE }
+                    ]
                 }
             });
             return response.text || '';
         } catch (error: any) {
+            // Rethrow Auth errors immediately
+            const errMsg = error.message || JSON.stringify(error);
+            if (errMsg.includes('API key') || errMsg.includes('401')) {
+                throw error;
+            }
+            
+            // Robust detection of Rate Limits (429)
+            // Google often returns { error: { code: 429, message: ... } }
+            const isRateLimit = 
+                error.status === 429 || 
+                error.code === 429 || 
+                (error.error && error.error.code === 429) ||
+                (typeof errMsg === 'string' && (errMsg.includes('429') || errMsg.includes('quota') || errMsg.includes('RESOURCE_EXHAUSTED')));
+
             attempt++;
-            const isRateLimit = error.status === 429 || error.code === 429 || (error.message && error.message.includes('429')) || (error.message && error.message.includes('quota'));
-            if (isRateLimit && attempt < maxRetries) {
-                const delay = Math.pow(2, attempt) * 2000 + Math.random() * 1000;
-                console.warn(`Gemini 429. Retry ${attempt}/${maxRetries} in ${Math.round(delay/1000)}s...`);
+            
+            if (isRateLimit) {
+                if (attempt >= maxRetries) throw error;
+                
+                // Exponential backoff: 4s, 8s, 16s... + jitter
+                const delay = Math.pow(2, attempt + 1) * 2000 + Math.random() * 1000;
+                console.warn(`Gemini 429 (Quota). Retry ${attempt}/${maxRetries} in ${Math.round(delay/1000)}s...`);
                 await sleep(delay);
+                continue;
+            }
+            // For other errors (500, 503), retry a few times too
+            if (attempt < 3) {
+                await sleep(2000);
                 continue;
             }
             throw error;
@@ -91,53 +174,128 @@ async function generateWithGemini(apiKey: string, prompt: string, pdfBase64: str
     throw new Error('Max retries exceeded for Gemini API');
 }
 
-// --- OPENAI IMPLEMENTATION ---
+// --- OPENAI & PERPLEXITY IMPLEMENTATION (OpenAI Compatible) ---
 
-async function generateWithOpenAI(apiKey: string, prompt: string, pdfBase64: string): Promise<string> {
-    // 1. Convert PDF Page to Image
-    const imageBase64 = await pdfBase64ToImageBase64(pdfBase64);
+async function generateWithOpenAICompatible(
+    provider: 'OPENAI' | 'PERPLEXITY',
+    apiKey: string, 
+    prompt: string, 
+    payloadData: string, // Can be Image Base64 (OpenAI) or Raw Text (Perplexity)
+    isImage: boolean,
+    maxRetries = 10
+): Promise<string> {
     
-    // 2. Call OpenAI API
-    try {
-        const response = await fetch('https://api.openai.com/v1/chat/completions', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${apiKey}`
-            },
-            body: JSON.stringify({
-                model: "gpt-4o", // Strong model for OCR
-                messages: [
-                    {
-                        role: "user",
-                        content: [
-                            { type: "text", text: prompt + " Return valid JSON." },
-                            { 
-                                type: "image_url", 
-                                image_url: { 
-                                    url: `data:image/jpeg;base64,${imageBase64}`,
-                                    detail: "high"
-                                } 
-                            }
-                        ]
-                    }
-                ],
-                response_format: { type: "json_object" },
-                max_tokens: 4096
-            })
-        });
-
-        if (!response.ok) {
-            const err = await response.json();
-            throw new Error(`OpenAI Error: ${err.error?.message || response.statusText}`);
+    // Configuration Switch
+    const config = {
+        OPENAI: {
+            url: 'https://api.openai.com/v1/chat/completions',
+            model: 'gpt-4o'
+        },
+        PERPLEXITY: {
+            url: 'https://api.perplexity.ai/chat/completions',
+            model: 'sonar' 
         }
+    }[provider];
 
-        const data = await response.json();
-        return data.choices[0].message.content || '';
-    } catch (e) {
-        console.error("OpenAI API call failed", e);
-        throw e;
+    let attempt = 0;
+    while (attempt < maxRetries) {
+        try {
+            const messages = [
+                {
+                    role: "user",
+                    content: isImage 
+                    ? [
+                        { type: "text", text: prompt + " Return valid JSON." },
+                        { 
+                            type: "image_url", 
+                            image_url: { 
+                                url: `data:image/jpeg;base64,${payloadData}`,
+                                detail: "high" 
+                            } 
+                        }
+                      ]
+                    : [
+                        { type: "text", text: `${prompt}\n\nDOCUMENT CONTENT:\n${payloadData}\n\nReturn valid JSON.` }
+                      ]
+                }
+            ];
+
+            const bodyPayload: any = {
+                model: config.model,
+                messages: messages
+            };
+            
+            // Only add JSON response format for OpenAI
+            if (provider === 'OPENAI') {
+                bodyPayload.response_format = { type: "json_object" };
+                bodyPayload.max_tokens = 4096;
+            }
+
+            const response = await fetch(config.url, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${apiKey}`
+                },
+                body: JSON.stringify(bodyPayload)
+            });
+
+            if (!response.ok) {
+                const errData = await response.json().catch(() => ({}));
+                const errorObj = errData.error || {};
+                const errMsg = errorObj.message || JSON.stringify(errData) || response.statusText;
+                const errCode = errorObj.code;
+                const status = response.status;
+
+                // 1. Auth Errors: Hard Stop
+                if (status === 401 || errCode === 'invalid_api_key') {
+                     throw new Error(`${provider} Auth Error: ${errMsg}`); 
+                }
+
+                // 2. Quota Errors (Billing): Hard Stop
+                if (errCode === 'insufficient_quota' || (errMsg && errMsg.includes('quota'))) {
+                     throw new Error(`OPENAI_QUOTA_EXCEEDED`); 
+                }
+
+                // 3. Rate Limit Errors (Speed): Retry
+                if (status === 429) {
+                     throw new Error(`OPENAI_RATE_LIMIT`);
+                }
+
+                // 4. Server Errors: Retry
+                if (status >= 500) {
+                     throw new Error(`OPENAI_SERVER_ERROR`);
+                }
+
+                throw new Error(`${provider} Error ${status}: ${errMsg}`);
+            }
+
+            const data = await response.json();
+            return data.choices[0].message.content || '';
+
+        } catch (e: any) {
+            const isRetryable = e.message === 'OPENAI_RATE_LIMIT' || e.message === 'OPENAI_SERVER_ERROR';
+            
+            if (e.message && (
+                e.message.includes('Auth Error') || 
+                e.message.includes('401') ||
+                e.message === 'OPENAI_QUOTA_EXCEEDED'
+            )) {
+                throw e;
+            }
+
+            attempt++;
+            if (isRetryable && attempt < maxRetries) {
+                 const delay = Math.pow(2, attempt) * 2000; 
+                 console.warn(`${provider} Error (${e.message}). Retry ${attempt}/${maxRetries} in ${Math.round(delay/1000)}s...`);
+                 await sleep(delay);
+                 continue;
+            }
+            
+            throw e;
+        }
     }
+    throw new Error(`Max retries exceeded for ${provider} API`);
 }
 
 // --- MAIN EXTRACTION ---
@@ -148,45 +306,102 @@ async function extractDataFromChunk(
     chunkBase64: string
 ): Promise<VoterRecord[]> {
     
-    // Strict JSON prompt
-    const prompt = `You are a strict data extraction engine. 
-    Extract all voter records from this electoral roll page.
-    Return ONLY a raw JSON array. No markdown formatting, no backticks, no introduction.
+    const prompt = `You are a specialized data extraction engine for Electoral Rolls.
+    Analyze the provided document data carefully.
+    It contains a list of voters.
     
-    Each object in the array must have these exact keys:
-    - orderNumber: string (The sequence number usually on the left)
-    - fullName: string (Last Name, First Name)
-    - address: string (Full address including number)
-    - idType: string (DNI, LE, LC, etc)
-    - idNumber: string (The identity document number)
-    - birthYear: string (Year of birth or "Clase")
-    - voted: boolean (false by default)
+    TASK:
+    Extract every single voter record visible.
+    
+    OUTPUT FORMAT:
+    Return ONLY a raw valid JSON array.
+    Ensure strict JSON syntax. 
+    Do NOT add comments or trailing commas.
+    Quote all keys and string values.
+    
+    SCHEMA:
+    Array<{
+      "orderNumber": "string",
+      "fullName": "string (Last Name, First Name)",
+      "address": "string",
+      "idType": "string",
+      "idNumber": "string (Digits only)",
+      "birthYear": "string",
+      "voted": false,
+      "inferredGender": "M or F (Infer from name)"
+    }>
 
-    If the page contains no voter records, return [].
-    Clean up any OCR noise. Ensure idNumber only contains digits.`;
+    NOTES:
+    - If empty, return [].
+    - Ignore headers/footers.
+    - Gender MUST be 'M' or 'F'.`;
 
     try {
         let text = '';
+        
         if (provider === 'OPENAI') {
-            text = await generateWithOpenAI(apiKey, prompt, chunkBase64);
-        } else {
-            text = await generateWithGemini(apiKey, prompt, chunkBase64);
+            // OpenAI supports Vision best
+            const imageBase64 = await pdfBase64ToImageBase64(chunkBase64);
+            text = await generateWithOpenAICompatible('OPENAI', apiKey, prompt, imageBase64, true);
+        } 
+        else if (provider === 'PERPLEXITY') {
+            // Perplexity primarily supports text. Convert PDF to text first.
+            const extractedText = await pdfBase64ToText(chunkBase64);
+            
+            if (extractedText.length < 50) {
+                // Not enough text, probably a scan.
+                throw new Error("El archivo parece ser una imagen escaneada. Perplexity no soporta OCR visual. Por favor use Gemini o OpenAI.");
+            }
+            
+            text = await generateWithOpenAICompatible('PERPLEXITY', apiKey, prompt, extractedText, false);
+        }
+        else {
+            // GEMINI (Default) supports PDF natively
+            text = await generateWithGemini(prompt, chunkBase64);
         }
         
-        const cleanText = text.replace(/```json/g, '').replace(/```/g, '').trim();
-        if (!cleanText.startsWith('[') && !cleanText.endsWith(']')) {
-            const match = cleanText.match(/\[.*\]/s);
-            if (match) return JSON.parse(match[0]);
-             // Try parsing as object if it returned a wrapper like { "records": [...] }
-            if (cleanText.startsWith('{')) {
-                const obj = JSON.parse(cleanText);
-                return Array.isArray(obj.records) ? obj.records : (Array.isArray(obj.data) ? obj.data : []);
-            }
-            return [];
+        // Clean up text
+        const cleanText = cleanAndRepairJson(text);
+        
+        if (!cleanText || cleanText === '[]') return [];
+
+        // Try parsing
+        try {
+             let parsed = JSON.parse(cleanText);
+             if (!Array.isArray(parsed)) {
+                 if (parsed.records) parsed = parsed.records;
+                 else if (parsed.data) parsed = parsed.data;
+                 else if (parsed.voters) parsed = parsed.voters;
+                 else parsed = [];
+             }
+             return parsed;
+        } catch (jsonErr: any) {
+            console.warn("JSON Parse Failed (Repair Attempted):", jsonErr.message, "\nText:", cleanText.substring(0, 100) + "...");
+            throw jsonErr;
         }
-        return JSON.parse(cleanText);
-    } catch (e) {
-        console.error("Chunk extraction error", e);
+        
+    } catch (e: any) {
+        const msg = e.message || '';
+        const rawErr = JSON.stringify(e);
+        
+        const isExpectedFatal = msg.includes('OPENAI_QUOTA_EXCEEDED') || msg.includes('Auth Error') || msg.includes('401') || msg.includes('escaneada');
+        
+        if (!isExpectedFatal) {
+            console.error("Chunk extraction error", rawErr.length > 5 ? rawErr : msg);
+        }
+
+        if (
+            msg.includes('Auth') || 
+            msg.includes('401') || 
+            msg.includes('quota') || 
+            msg.includes('billing') ||
+            msg.includes('OPENAI_QUOTA_EXCEEDED') ||
+            msg.includes('OPENAI_RATE_LIMIT') ||
+            msg.includes('RESOURCE_EXHAUSTED') ||
+            msg.includes('escaneada')
+        ) {
+            throw e;
+        }
         return [];
     }
 }
@@ -219,21 +434,28 @@ export const extractDataFromPdf = async (
 
       try {
         const records = await extractDataFromChunk(apiKey, provider, chunkBase64);
-        if (Array.isArray(records) && records.length > 0) allRecords.push(...records);
+        if (Array.isArray(records) && records.length > 0) {
+            allRecords.push(...records);
+        } else {
+            // Only log simple message if it's just an empty page
+            console.log(`Page ${start+1}: No records extracted.`);
+        }
       } catch (chunkErr) {
-        console.error(`Chunk ${start+1}-${end+1} failed:`, chunkErr);
+        throw chunkErr;
       }
 
-      // Delay to be polite to APIs (Gemini needs more, OpenAI less but good practice)
       if (i + chunkPages < totalPages) {
-        await sleep(provider === 'GEMINI' ? 4000 : 1000);
+        // Delays
+        await sleep(provider === 'GEMINI' ? 3000 : 2000);
       }
     }
 
-    if (allRecords.length === 0) throw new Error('No records extracted from PDF');
+    if (allRecords.length === 0) throw new Error('No records extracted from PDF. Check file content or API limits.');
     return allRecords;
   } catch (err: any) {
-    console.error('PDF Processing Error', err);
+    if (!err.message?.includes('OPENAI_QUOTA_EXCEEDED')) {
+        console.error('PDF Processing Error', JSON.stringify(err));
+    }
     throw err;
   }
 };

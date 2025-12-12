@@ -1,9 +1,8 @@
-
 import React, { useState, useEffect } from 'react';
-import { Upload, AlertCircle, Loader2, Database, ShieldCheck, Trash2, Plus, FileSpreadsheet, Cloud, CloudOff, RefreshCw, Terminal, X, Copy, Check, Settings2 } from 'lucide-react';
+import { Upload, AlertCircle, Loader2, Database, ShieldCheck, Trash2, Plus, FileSpreadsheet, Cloud, CloudOff, RefreshCw, Terminal, X, Copy, Check, Settings2, LogOut, History, Clock, Globe } from 'lucide-react';
 import { extractDataFromPdf } from './services/geminiService';
 import { parseCsvFile } from './services/csvService';
-import { VoterRecord, AppState, ProcessingError, ExtractionStats, AiProvider } from './types';
+import { VoterRecord, AppState, ProcessingError, ExtractionStats, AiProvider, ProcessedFile } from './types';
 import { StatsOverview } from './components/StatsOverview';
 import { DataTable } from './components/DataTable';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
@@ -37,7 +36,9 @@ create policy "Public Access" on public.padron_records
 
 const App: React.FC = () => {
   // Credentials State
-  const [apiKey, setApiKey] = useState<string>('');
+  const [geminiKey, setGeminiKey] = useState<string>('');
+  const [openaiKey, setOpenaiKey] = useState<string>('');
+  const [perplexityKey, setPerplexityKey] = useState<string>('');
   const [provider, setProvider] = useState<AiProvider>('GEMINI');
   
   const [sbUrl, setSbUrl] = useState<string>('');
@@ -51,6 +52,10 @@ const App: React.FC = () => {
   const [supabaseClient, setSupabaseClient] = useState<SupabaseClient | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
   
+  // History State
+  const [fileHistory, setFileHistory] = useState<ProcessedFile[]>([]);
+  const [showHistory, setShowHistory] = useState(false);
+  
   // SQL Help Modal State
   const [showSqlHelp, setShowSqlHelp] = useState(false);
   const [copiedSql, setCopiedSql] = useState(false);
@@ -63,7 +68,10 @@ const App: React.FC = () => {
   // 1. Initialize from Env Vars or LocalStorage on mount
   useEffect(() => {
     // Check Env Vars
-    if (process.env.API_KEY) setApiKey(process.env.API_KEY);
+    if (process.env.API_KEY) setGeminiKey(process.env.API_KEY);
+    if (process.env.OPENAI_API_KEY) setOpenaiKey(process.env.OPENAI_API_KEY);
+    if (process.env.PERPLEXITY_API_KEY) setPerplexityKey(process.env.PERPLEXITY_API_KEY);
+
     if (process.env.SUPABASE_URL) setSbUrl(process.env.SUPABASE_URL);
     if (process.env.SUPABASE_ANON_KEY) setSbKey(process.env.SUPABASE_ANON_KEY);
 
@@ -80,25 +88,49 @@ const App: React.FC = () => {
       }
     }
     
-    // Check Local Storage for credentials (optional, for UX convenience)
+    // Check Local Storage for History
+    const savedHistory = localStorage.getItem('padron_file_history');
+    if (savedHistory) {
+      try {
+        const parsed = JSON.parse(savedHistory);
+        if (Array.isArray(parsed)) setFileHistory(parsed);
+      } catch (e) {}
+    }
+    
+    // Check Local Storage for credentials
     const savedCreds = localStorage.getItem('padron_creds');
     if (savedCreds) {
-        const c = JSON.parse(savedCreds);
-        if (c.apiKey) setApiKey(c.apiKey);
-        if (c.provider) setProvider(c.provider);
-        if (c.sbUrl) setSbUrl(c.sbUrl);
-        if (c.sbKey) setSbKey(c.sbKey);
+        try {
+            const c = JSON.parse(savedCreds);
+            if (c.geminiKey) setGeminiKey(c.geminiKey);
+            else if (c.apiKey && !c.openaiKey && !c.perplexityKey) setGeminiKey(c.apiKey); // Legacy fallback
+            
+            if (c.openaiKey) setOpenaiKey(c.openaiKey);
+            if (c.perplexityKey) setPerplexityKey(c.perplexityKey);
+            if (c.provider) setProvider(c.provider);
+            if (c.sbUrl) setSbUrl(c.sbUrl);
+            if (c.sbKey) setSbKey(c.sbKey);
+        } catch(e) {}
     }
   }, []);
 
-  // 2. Initialize Supabase Client whenever credentials change and are valid
+  // 2. Initialize Supabase Client (Robust Connection Logic)
   useEffect(() => {
-    if (sbUrl.startsWith('http') && sbKey.length > 10) {
+    // Clean inputs for logic usage
+    let url = sbUrl ? sbUrl.trim() : '';
+    const key = sbKey ? sbKey.trim() : '';
+
+    // Auto-fix missing protocol
+    if (url && !url.startsWith('http')) {
+        url = `https://${url}`;
+    }
+
+    if (url.startsWith('http') && key.length > 20) {
         try {
-            const client = createClient(sbUrl, sbKey);
+            const client = createClient(url, key);
             setSupabaseClient(client);
         } catch (e) {
-            console.error("Invalid Supabase config");
+            console.error("Invalid Supabase config:", e);
             setSupabaseClient(null);
         }
     } else {
@@ -111,13 +143,44 @@ const App: React.FC = () => {
     localStorage.setItem('padron_records', JSON.stringify(records));
   }, [records]);
 
+  // 4. Persist History
+  useEffect(() => {
+    localStorage.setItem('padron_file_history', JSON.stringify(fileHistory));
+  }, [fileHistory]);
+
   const handleCredentialsSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (apiKey.trim().length > 5) {
-      setHasCredentials(true);
-      // Save to local storage for convenience
-      localStorage.setItem('padron_creds', JSON.stringify({ apiKey, provider, sbUrl, sbKey }));
+    let activeKey = '';
+    
+    if (provider === 'GEMINI') activeKey = geminiKey.trim();
+    else if (provider === 'OPENAI') activeKey = openaiKey.trim();
+    else if (provider === 'PERPLEXITY') activeKey = perplexityKey.trim();
+    
+    // Auto-fix Supabase URL for storage if needed
+    let cleanSbUrl = sbUrl.trim();
+    if (cleanSbUrl && !cleanSbUrl.startsWith('http')) {
+        cleanSbUrl = `https://${cleanSbUrl}`;
+        setSbUrl(cleanSbUrl); // Update state to reflect fix in UI
     }
+
+    if (activeKey.length > 5) {
+      setHasCredentials(true);
+      localStorage.setItem('padron_creds', JSON.stringify({ 
+          geminiKey: geminiKey.trim(), 
+          openaiKey: openaiKey.trim(), 
+          perplexityKey: perplexityKey.trim(),
+          provider, 
+          sbUrl: cleanSbUrl, 
+          sbKey: sbKey.trim() 
+      }));
+    } else {
+        alert("Por favor ingrese una API Key válida para el proveedor seleccionado.");
+    }
+  };
+
+  const logout = () => {
+      setHasCredentials(false);
+      setAppState(AppState.IDLE);
   };
 
   const inferGender = (fullName: string): 'M' | 'F' => {
@@ -144,7 +207,7 @@ const App: React.FC = () => {
     const streetData: Record<string, { male: number, female: number, total: number }> = {};
 
     data.forEach(r => {
-      const gender = inferGender(r.fullName);
+      const gender = r.inferredGender || inferGender(r.fullName);
       if (gender === 'F') femaleCount++; else maleCount++;
 
       const year = parseInt(r.birthYear);
@@ -185,59 +248,83 @@ const App: React.FC = () => {
   };
 
   const uploadToSupabase = async (recordsToUpload: VoterRecord[]) => {
-      if (!supabaseClient) return;
+      if (!supabaseClient) {
+          setError({ message: "No conectado a Supabase", details: "Configura la URL y API Key en el menú de inicio." });
+          return;
+      }
+      
       setIsSyncing(true);
       setError(null);
       
       try {
-          // 1. Filter out records without ID
+          // 1. Data Prep & Sanitization
           const validRecords = recordsToUpload.filter(r => r.idNumber && r.idNumber.length > 3);
-
-          // 2. Deduplicate records within this batch
+          
+          // Deduplicate by ID
           const uniqueBatch = new Map();
           validRecords.forEach(r => {
-              const key = r.idNumber.trim(); 
-              if (!uniqueBatch.has(key)) {
-                  uniqueBatch.set(key, r);
+              // Normalize ID: Remove dots, spaces
+              const cleanId = r.idNumber.replace(/[^0-9]/g, '');
+              if (cleanId && !uniqueBatch.has(cleanId)) {
+                  uniqueBatch.set(cleanId, { ...r, idNumber: cleanId }); // Use clean ID
               }
           });
           
           const uniqueRecordsToUpload = Array.from(uniqueBatch.values());
-
           if (uniqueRecordsToUpload.length === 0) {
-              console.warn("No valid unique records to upload.");
+              alert("No se encontraron registros con DNI válido para subir.");
               setIsSyncing(false);
               return;
           }
 
-          const rows = uniqueRecordsToUpload.map(r => ({
-              order_number: r.orderNumber,
-              full_name: r.fullName,
-              address: r.address,
-              id_type: r.idType,
-              id_number: r.idNumber,
-              birth_year: r.birthYear,
-              voted: r.voted,
-              inferred_gender: inferGender(r.fullName)
-          }));
-          
-          const { error } = await supabaseClient.from('padron_records').upsert(rows, { onConflict: 'id_number' });
-          
-          if (error) {
-            if (
-                error.message.includes('does not exist') || 
-                error.message.includes('schema cache') ||
-                error.code === '42P01' 
-            ) {
-                setShowSqlHelp(true);
-                throw new Error("Tabla 'padron_records' no encontrada en Supabase. Ver solución SQL.");
-            }
-            throw error;
+          // 2. Batch Upload (Chunking) to avoid Payload Too Large or Timeouts
+          const BATCH_SIZE = 100;
+          const batches = [];
+          for (let i = 0; i < uniqueRecordsToUpload.length; i += BATCH_SIZE) {
+              batches.push(uniqueRecordsToUpload.slice(i, i + BATCH_SIZE));
           }
-          console.log(`Carga a Supabase exitosa (${rows.length} registros).`);
+
+          console.log(`Starting upload: ${uniqueRecordsToUpload.length} records in ${batches.length} batches.`);
+
+          for (let i = 0; i < batches.length; i++) {
+              const batch = batches[i];
+              const rows = batch.map(r => ({
+                  order_number: r.orderNumber,
+                  full_name: r.fullName,
+                  address: r.address,
+                  id_type: r.idType,
+                  id_number: r.idNumber, // Already cleaned
+                  birth_year: r.birthYear,
+                  voted: r.voted,
+                  inferred_gender: r.inferredGender || inferGender(r.fullName)
+              }));
+
+              const { error } = await supabaseClient
+                  .from('padron_records')
+                  .upsert(rows, { onConflict: 'id_number' });
+
+              if (error) throw error;
+          }
+          
+          alert(`✅ Sincronización completada: ${uniqueRecordsToUpload.length} registros actualizados en la nube.`);
+
       } catch (err: any) {
-          console.error("Supabase Error:", err);
-          setError({ message: "Error Supabase: " + err.message });
+          console.error("Supabase Sync Error:", err);
+          const rawMsg = err.message || (typeof err === 'object' ? JSON.stringify(err) : String(err));
+          
+          let friendlyMsg = "Error al sincronizar";
+          let details = rawMsg;
+
+          if (rawMsg.includes('does not exist') || rawMsg.includes('42P01')) {
+              friendlyMsg = "Tabla no encontrada";
+              details = "La tabla 'padron_records' no existe. Ejecuta el script SQL sugerido.";
+              setShowSqlHelp(true);
+          } else if (rawMsg.includes('fetch') || rawMsg.includes('Failed to fetch')) {
+               friendlyMsg = "Error de Conexión";
+               details = "No se pudo conectar con Supabase. Verifica tu URL.";
+          }
+
+          setError({ message: friendlyMsg, details: details });
       } finally {
           setIsSyncing(false);
       }
@@ -252,6 +339,17 @@ const App: React.FC = () => {
     navigator.clipboard.writeText(SQL_SCHEMA_HELP);
     setCopiedSql(true);
     setTimeout(() => setCopiedSql(false), 2000);
+  };
+
+  // Add file processing success to history
+  const addToHistory = (file: File, count: number) => {
+    const newItem: ProcessedFile = {
+        name: file.name,
+        size: file.size,
+        processedAt: new Date().toISOString(),
+        recordCount: count
+    };
+    setFileHistory(prev => [newItem, ...prev]);
   };
 
   // Main processing loop
@@ -271,6 +369,11 @@ const App: React.FC = () => {
       const file = processingQueue[0];
       let processingSuccess = false;
       
+      let currentKey = '';
+      if (provider === 'GEMINI') currentKey = geminiKey.trim();
+      else if (provider === 'OPENAI') currentKey = openaiKey.trim();
+      else if (provider === 'PERPLEXITY') currentKey = perplexityKey.trim();
+      
       try {
         let newRecords: VoterRecord[] = [];
 
@@ -283,16 +386,13 @@ const App: React.FC = () => {
                 reader.onerror = reject;
                 reader.readAsDataURL(file);
             });
-            // PASS PROVIDER HERE
-            newRecords = await extractDataFromPdf(apiKey, base64String, provider);
+            newRecords = await extractDataFromPdf(currentKey, base64String, provider);
         }
 
         if (newRecords.length > 0) {
-             setRecords(prev => {
-                 const updated = [...prev, ...newRecords];
-                 return updated;
-             });
-             // Auto-upload chunk if connected
+             setRecords(prev => [...prev, ...newRecords]);
+             addToHistory(file, newRecords.length); // Add to history on success
+
              if (supabaseClient) {
                  await uploadToSupabase(newRecords);
              }
@@ -300,14 +400,78 @@ const App: React.FC = () => {
         }
         
       } catch (err: any) {
-        console.error(`Error processing file ${file.name}:`, err);
-        setError({ message: `Error en archivo: ${file.name}`, details: err.message });
+        // IMPROVED ERROR PARSING
+        let rawMsg = '';
+        if (typeof err === 'string') {
+             rawMsg = err;
+        } else if (err.error && err.error.message) {
+             // Handle Google API Error Structure
+             rawMsg = JSON.stringify(err);
+        } else if (err.message) {
+             rawMsg = err.message;
+        } else {
+             rawMsg = JSON.stringify(err);
+        }
+        
+        // Try to decode if it looks like a JSON string error (from logs)
+        if (rawMsg.startsWith('{') && (rawMsg.includes('"status":') || rawMsg.includes('"code":'))) {
+            try {
+                const parsedObj = JSON.parse(rawMsg);
+                if (parsedObj.name && parsedObj.status) {
+                   rawMsg = `Error ${parsedObj.status} (${parsedObj.name})`;
+                } else if (parsedObj.error) {
+                    // Google format {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}}
+                    rawMsg = JSON.stringify(parsedObj.error);
+                }
+            } catch(e) {}
+        }
+        
+        console.error(`Error processing file ${file.name}:`, rawMsg);
+        
+        let userMessage = `Error en archivo: ${file.name}`;
+        let details = rawMsg;
+        let isFatal = false;
+        let isRateLimit = false;
+
+        if (rawMsg.includes('OPENAI_QUOTA_EXCEEDED')) {
+            userMessage = "Límite de cuota excedido (OpenAI/Perplexity)";
+            details = "Tu cuenta se quedó sin créditos. Por favor revisa tu facturación.";
+            isFatal = true;
+        } else if (rawMsg.includes('API key') || rawMsg.includes('401') || rawMsg.includes('Incorrect API key') || rawMsg.includes('Auth Error')) {
+            userMessage = "Error de Autenticación";
+            details = "La API Key no es válida. Por favor configúrala nuevamente.";
+            isFatal = true;
+        } else if (
+            rawMsg.includes('429') || 
+            rawMsg.includes('quota') || 
+            rawMsg.includes('RESOURCE_EXHAUSTED') || 
+            rawMsg.includes('LimitExceeded')
+        ) {
+             userMessage = "Límite de Cuota/Velocidad Excedido";
+             details = "La API está saturada o sin cuota (429/Resource Exhausted). Espera o usa otra Key.";
+             isRateLimit = true;
+             // If it is resource exhausted, often fatal for the session
+             if (rawMsg.includes('RESOURCE_EXHAUSTED')) isFatal = true;
+        } else if (rawMsg.includes('escaneada')) {
+             userMessage = "Formato no soportado por IA seleccionada";
+             details = rawMsg; // "El archivo parece ser una imagen..."
+        }
+
+        setError({ message: userMessage, details: details });
         processingSuccess = false;
+        
+        if (isFatal) {
+            setProcessingQueue([]); 
+            return; 
+        }
+        // If it's a rate limit error that bubbled up despite retries, we likely need a much longer pause
+        if (isRateLimit) {
+            await new Promise(resolve => setTimeout(resolve, 15000));
+        }
       } finally {
-        // DELAY STRATEGY FOR RATE LIMITS
-        // If Gemini: 4s/12s. If OpenAI: 1s/2s (mostly fast).
-        let successDelay = provider === 'GEMINI' ? 4000 : 1000;
-        let errorDelay = provider === 'GEMINI' ? 12000 : 2000;
+        // Delay between files
+        let successDelay = provider === 'GEMINI' ? 4000 : 2500;
+        let errorDelay = provider === 'GEMINI' ? 15000 : 30000;
         
         const delay = processingSuccess ? successDelay : errorDelay;
         await new Promise(resolve => setTimeout(resolve, delay));
@@ -317,13 +481,13 @@ const App: React.FC = () => {
       }
     };
     processNextInQueue();
-  }, [processingQueue, apiKey, provider, supabaseClient]); 
+  }, [processingQueue, geminiKey, openaiKey, perplexityKey, provider, supabaseClient]); 
 
   const handleFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
     const files = event.target.files;
     if (!files || files.length === 0) return;
 
-    const validFiles = Array.from(files).filter((f: File) => 
+    const validFiles: File[] = (Array.from(files) as File[]).filter((f: File) => 
         f.type === 'application/pdf' || 
         f.type === 'text/csv' || 
         f.name.endsWith('.csv')
@@ -333,9 +497,40 @@ const App: React.FC = () => {
       setError({ message: 'Solo se permiten archivos PDF o CSV.' });
       return;
     }
+
+    // Check History for duplicates
+    const filesToProcess: File[] = [];
+    let duplicateCount = 0;
+
+    validFiles.forEach(file => {
+        const isDuplicate = fileHistory.some(h => h.name === file.name && h.size === file.size);
+        if (isDuplicate) {
+            duplicateCount++;
+        }
+    });
+
+    if (duplicateCount > 0) {
+        const confirmMsg = duplicateCount === 1 
+            ? "Se detectó 1 archivo que ya fue procesado anteriormente. ¿Deseas procesarlo de nuevo?"
+            : `Se detectaron ${duplicateCount} archivos que ya fueron procesados. ¿Deseas procesarlos de nuevo?`;
+        
+        if (window.confirm(confirmMsg)) {
+            filesToProcess.push(...validFiles);
+        } else {
+            validFiles.forEach(file => {
+                const isDuplicate = fileHistory.some(h => h.name === file.name && h.size === file.size);
+                if (!isDuplicate) filesToProcess.push(file);
+            });
+        }
+    } else {
+        filesToProcess.push(...validFiles);
+    }
+
+    if (filesToProcess.length === 0) return;
+
     setError(null);
-    setTotalFilesToProcess(prev => prev + validFiles.length);
-    setProcessingQueue(prev => [...prev, ...validFiles]);
+    setTotalFilesToProcess(prev => prev + filesToProcess.length);
+    setProcessingQueue(prev => [...prev, ...filesToProcess]);
   };
 
   const exportToCSV = () => {
@@ -344,25 +539,27 @@ const App: React.FC = () => {
     const csvContent = [
       headers.join(','),
       ...records.map(r => [
-        r.orderNumber, `"${r.fullName}"`, inferGender(r.fullName), `"${r.address}"`, r.idType, r.idNumber, r.birthYear
+        r.orderNumber, `"${r.fullName}"`, r.inferredGender || inferGender(r.fullName), `"${r.address}"`, r.idType, r.idNumber, r.birthYear
       ].join(','))
     ].join('\n');
     const blob = new Blob(["\uFEFF" + csvContent], { type: 'text/csv;charset=utf-8;' });
     const link = document.createElement('a');
     if (link.download !== undefined) {
-      const url = URL.createObjectURL(blob);
-      link.setAttribute('href', url);
-      link.setAttribute('download', `padron_export.csv`);
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+        const url = URL.createObjectURL(blob);
+        link.setAttribute('href', url);
+        link.setAttribute('download', `padron_export.csv`);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
     }
   };
 
   const clearSession = () => {
-    if (window.confirm("¿Borrar todos los datos locales?")) {
+    if (window.confirm("¿Borrar datos y historial local?")) {
       setRecords([]);
+      setFileHistory([]);
       localStorage.removeItem('padron_records');
+      localStorage.removeItem('padron_file_history');
       setAppState(AppState.IDLE);
       setError(null);
     }
@@ -370,6 +567,15 @@ const App: React.FC = () => {
 
   const stats = calculateStats(records);
   const batchProgress = totalFilesToProcess > 0 ? Math.round((processedFilesCount / totalFilesToProcess) * 100) : 0;
+  
+  const getProviderDisplayName = (p: AiProvider) => {
+      switch(p) {
+          case 'GEMINI': return 'Gemini 2.5 Flash';
+          case 'OPENAI': return 'OpenAI GPT-4o';
+          case 'PERPLEXITY': return 'Perplexity Sonar';
+          default: return p;
+      }
+  };
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 font-sans">
@@ -390,7 +596,7 @@ const App: React.FC = () => {
                         <span>Conectado</span>
                     </div>
                 ) : (
-                    <div className="flex items-center space-x-1 px-3 py-1 bg-slate-100 text-slate-500 rounded-full text-xs font-semibold border border-slate-200">
+                    <div className="flex items-center space-x-1 px-3 py-1 bg-slate-100 text-slate-500 rounded-full text-xs font-semibold border border-slate-200" title="Verifique la URL y Key">
                         <CloudOff className="w-3 h-3" />
                         <span>Offline</span>
                     </div>
@@ -418,39 +624,60 @@ const App: React.FC = () => {
                 <p className="text-slate-500 mt-2 text-sm">Seleccione el proveedor e ingrese la API Key.</p>
               </div>
               <form onSubmit={handleCredentialsSubmit} className="space-y-4">
-                
-                {/* PROVIDER SELECTOR */}
                 <div>
                      <label className="text-xs font-bold text-slate-700 uppercase flex items-center gap-2 mb-1">
                         <Settings2 className="w-3 h-3" /> Proveedor de IA
                      </label>
-                     <div className="grid grid-cols-2 gap-2">
+                     <div className="grid grid-cols-3 gap-2">
                         <button type="button" 
                             onClick={() => setProvider('GEMINI')}
-                            className={`px-4 py-2 text-sm font-medium rounded-lg border transition-all ${provider === 'GEMINI' ? 'bg-blue-50 border-blue-500 text-blue-700 ring-1 ring-blue-500' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'}`}
+                            className={`px-2 py-2 text-xs font-medium rounded-lg border transition-all ${provider === 'GEMINI' ? 'bg-blue-50 border-blue-500 text-blue-700 ring-1 ring-blue-500' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'}`}
                         >
-                            Google Gemini
+                            Gemini
                         </button>
                         <button type="button" 
                             onClick={() => setProvider('OPENAI')}
-                            className={`px-4 py-2 text-sm font-medium rounded-lg border transition-all ${provider === 'OPENAI' ? 'bg-teal-50 border-teal-500 text-teal-700 ring-1 ring-teal-500' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'}`}
+                            className={`px-2 py-2 text-xs font-medium rounded-lg border transition-all ${provider === 'OPENAI' ? 'bg-teal-50 border-teal-500 text-teal-700 ring-1 ring-teal-500' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'}`}
                         >
                             OpenAI
+                        </button>
+                         <button type="button" 
+                            onClick={() => setProvider('PERPLEXITY')}
+                            className={`px-2 py-2 text-xs font-medium rounded-lg border transition-all ${provider === 'PERPLEXITY' ? 'bg-cyan-50 border-cyan-600 text-cyan-800 ring-1 ring-cyan-600' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'}`}
+                        >
+                            Perplexity
                         </button>
                      </div>
                 </div>
 
-                <div>
-                    <label className="text-xs font-bold text-slate-700 uppercase">
-                        {provider === 'GEMINI' ? 'Gemini API Key' : 'OpenAI API Key'} *
-                    </label>
-                    <input type="password" required className="w-full px-4 py-2 mt-1 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 outline-none"
-                        value={apiKey} onChange={(e) => setApiKey(e.target.value)} 
-                        placeholder={provider === 'GEMINI' ? "Ej: AIzaSy..." : "Ej: sk-proj-..."} />
-                    {provider === 'OPENAI' && (
-                        <p className="text-[10px] text-slate-400 mt-1">Se usará el modelo GPT-4o para mejor OCR.</p>
-                    )}
-                </div>
+                {provider === 'GEMINI' && (
+                     <div className="animate-fade-in">
+                        <label className="text-xs font-bold text-slate-700 uppercase">Gemini API Key *</label>
+                        <input type="password" required={provider === 'GEMINI'} className="w-full px-4 py-2 mt-1 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 outline-none"
+                            value={geminiKey} onChange={(e) => setGeminiKey(e.target.value)} 
+                            placeholder="Ej: AIzaSy..." />
+                    </div>
+                )}
+                
+                {provider === 'OPENAI' && (
+                    <div className="animate-fade-in">
+                        <label className="text-xs font-bold text-slate-700 uppercase">OpenAI API Key *</label>
+                        <input type="password" required={provider === 'OPENAI'} className="w-full px-4 py-2 mt-1 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-teal-500 outline-none"
+                            value={openaiKey} onChange={(e) => setOpenaiKey(e.target.value)} 
+                            placeholder="Ej: sk-proj-..." />
+                        <p className="text-[10px] text-slate-400 mt-1">Se requiere acceso a GPT-4o.</p>
+                    </div>
+                )}
+                
+                 {provider === 'PERPLEXITY' && (
+                    <div className="animate-fade-in">
+                        <label className="text-xs font-bold text-slate-700 uppercase">Perplexity API Key *</label>
+                        <input type="password" required={provider === 'PERPLEXITY'} className="w-full px-4 py-2 mt-1 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-cyan-600 outline-none"
+                            value={perplexityKey} onChange={(e) => setPerplexityKey(e.target.value)} 
+                            placeholder="Ej: pplx-..." />
+                        <p className="text-[10px] text-slate-400 mt-1">Se usará el modelo Sonar.</p>
+                    </div>
+                )}
                 
                 <div className="pt-2 border-t border-slate-100">
                     <label className="text-xs font-bold text-slate-700 uppercase flex items-center gap-2">
@@ -468,7 +695,7 @@ const App: React.FC = () => {
                         value={sbKey} onChange={(e) => setSbKey(e.target.value)} placeholder="Ej: eyJhbGci..." />
                 </div>
 
-                <button type="submit" disabled={apiKey.length < 5}
+                <button type="submit"
                   className="w-full bg-slate-900 text-white py-2.5 rounded-lg font-medium hover:bg-slate-800 disabled:opacity-50 transition-colors mt-2">
                   Entrar
                 </button>
@@ -482,7 +709,7 @@ const App: React.FC = () => {
                 <div className="w-full max-w-2xl text-center space-y-6">
                   <h1 className="text-4xl font-bold text-slate-900 tracking-tight">Carga de Datos</h1>
                   <p className="text-lg text-slate-500">
-                      Procesando con <span className="font-bold text-slate-700">{provider === 'GEMINI' ? 'Gemini 2.5 Flash' : 'OpenAI GPT-4o'}</span>.
+                      Procesando con <span className="font-bold text-slate-700">{getProviderDisplayName(provider)}</span>.
                       <br/>Arrastre archivos PDF del padrón o CSV.
                   </p>
                   
@@ -496,6 +723,17 @@ const App: React.FC = () => {
                       <input type="file" className="hidden" accept=".pdf, .csv" multiple onChange={handleFileUpload} />
                     </label>
                   </div>
+
+                  <div className="mt-6 flex justify-center gap-4">
+                      {fileHistory.length > 0 && (
+                          <button onClick={() => setShowHistory(true)} className="flex items-center space-x-2 text-xs text-blue-600 bg-blue-50 px-3 py-1.5 rounded-full hover:bg-blue-100 transition-colors">
+                              <History className="w-3 h-3" /> <span>Ver Historial ({fileHistory.length})</span>
+                          </button>
+                      )}
+                      <button onClick={logout} className="flex items-center space-x-2 text-xs text-slate-400 hover:text-slate-600 px-3 py-1.5">
+                         <LogOut className="w-3 h-3" /> <span>Cambiar Credenciales</span>
+                      </button>
+                  </div>
                 </div>
               </div>
             ) : null}
@@ -504,7 +742,7 @@ const App: React.FC = () => {
               <div className="flex flex-col items-center justify-center min-h-[50vh]">
                 <Loader2 className="w-16 h-16 text-blue-600 animate-spin mb-6" />
                 <h3 className="text-xl font-bold text-slate-900">Procesando {processedFilesCount + 1} de {totalFilesToProcess}</h3>
-                <p className="text-sm text-slate-500 mt-2">Usando {provider}...</p>
+                <p className="text-sm text-slate-500 mt-2">Usando {getProviderDisplayName(provider)}...</p>
                 <div className="mt-4 w-64 h-2 bg-slate-200 rounded-full overflow-hidden">
                     <div className="h-full bg-blue-600 transition-all duration-300" style={{ width: `${batchProgress}%` }}></div>
                 </div>
@@ -521,6 +759,15 @@ const App: React.FC = () => {
                    </div>
                    
                    <div className="flex items-center gap-2">
+                        {fileHistory.length > 0 && (
+                            <button 
+                                onClick={() => setShowHistory(true)}
+                                className="p-2 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors"
+                                title="Ver Historial"
+                            >
+                                <History className="w-4 h-4" />
+                            </button>
+                        )}
                         {supabaseClient && (
                             <button 
                                 onClick={handleManualSync} 
@@ -536,8 +783,11 @@ const App: React.FC = () => {
                             <span>Importar Más</span>
                             <input type="file" className="hidden" accept=".pdf, .csv" multiple onChange={handleFileUpload} />
                         </label>
-                        <button onClick={clearSession} className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors">
+                        <button onClick={clearSession} className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors" title="Borrar todo">
                             <Trash2 className="w-4 h-4" />
+                        </button>
+                        <button onClick={logout} className="p-2 text-slate-400 hover:text-slate-600 rounded-lg transition-colors" title="Cerrar Sesión">
+                            <LogOut className="w-4 h-4" />
                         </button>
                    </div>
                  </div>
@@ -546,12 +796,20 @@ const App: React.FC = () => {
                     <div className="bg-amber-50 border-l-4 border-amber-400 p-4 rounded flex justify-between items-center">
                         <div className="flex items-center gap-2 text-amber-800 text-sm">
                             <AlertCircle className="w-4 h-4" />
-                            <span>{error.message}</span>
+                            <div className="flex flex-col">
+                                <span className="font-bold">{error.message}</span>
+                                <span className="text-xs opacity-90">{error.details}</span>
+                            </div>
                         </div>
-                        <div className="flex gap-4">
+                        <div className="flex gap-4 items-center">
                              {(error.message.includes('Supabase') || error.message.includes('Tabla')) && (
                                  <button onClick={() => setShowSqlHelp(true)} className="text-amber-700 underline text-xs font-bold">
                                      Ver Solución SQL
+                                 </button>
+                             )}
+                             {(error.message.includes('cuota') || error.message.includes('Autenticación') || error.message.includes('Resource Exhausted')) && (
+                                 <button onClick={logout} className="bg-white border border-amber-300 px-3 py-1 rounded text-amber-800 text-xs font-bold hover:bg-amber-50">
+                                     Cambiar Configuración
                                  </button>
                              )}
                              <button onClick={() => setError(null)} className="text-amber-600 hover:text-amber-900 text-xs font-bold">Cerrar</button>
@@ -562,6 +820,54 @@ const App: React.FC = () => {
                  <StatsOverview stats={stats} />
                  <DataTable data={records} onExport={exportToCSV} />
               </div>
+            )}
+
+            {/* Modal Historial */}
+            {showHistory && (
+                <div className="fixed inset-0 bg-slate-900/50 flex items-center justify-center p-4 z-50">
+                    <div className="bg-white rounded-xl shadow-2xl max-w-lg w-full flex flex-col max-h-[80vh]">
+                        <div className="p-5 border-b border-slate-100 flex justify-between items-center">
+                            <h3 className="font-bold text-slate-900 flex items-center gap-2">
+                                <Clock className="w-4 h-4 text-slate-500" /> Historial de Archivos
+                            </h3>
+                            <button onClick={() => setShowHistory(false)}><X className="w-5 h-5 text-slate-400" /></button>
+                        </div>
+                        <div className="p-0 overflow-y-auto flex-1 custom-scrollbar">
+                            {fileHistory.length === 0 ? (
+                                <div className="p-8 text-center text-slate-400 text-sm">No hay archivos procesados aún.</div>
+                            ) : (
+                                <table className="w-full text-sm text-left">
+                                    <thead className="bg-slate-50 text-xs text-slate-500 uppercase">
+                                        <tr>
+                                            <th className="px-4 py-3">Archivo</th>
+                                            <th className="px-4 py-3 text-right">Registros</th>
+                                            <th className="px-4 py-3 text-right">Fecha</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-50">
+                                        {fileHistory.map((file, i) => (
+                                            <tr key={i} className="hover:bg-slate-50/50">
+                                                <td className="px-4 py-2 font-medium text-slate-700 truncate max-w-[150px]" title={file.name}>{file.name}</td>
+                                                <td className="px-4 py-2 text-right text-slate-600">{file.recordCount}</td>
+                                                <td className="px-4 py-2 text-right text-slate-400 text-xs">
+                                                    {new Date(file.processedAt).toLocaleDateString()} {new Date(file.processedAt).getHours()}:{new Date(file.processedAt).getMinutes().toString().padStart(2, '0')}
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            )}
+                        </div>
+                        <div className="p-4 bg-slate-50 border-t border-slate-100 rounded-b-xl flex justify-between items-center">
+                            <button onClick={() => {
+                                if(confirm("¿Borrar historial?")) { setFileHistory([]); }
+                            }} className="text-xs text-red-500 hover:text-red-700">Limpiar Historial</button>
+                            <button onClick={() => setShowHistory(false)} className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-xs font-bold hover:bg-slate-50">
+                                Cerrar
+                            </button>
+                        </div>
+                    </div>
+                </div>
             )}
 
             {/* Modal de Ayuda SQL */}

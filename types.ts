@@ -7,6 +7,7 @@ export interface VoterRecord {
   idNumber: string;
   birthYear: string;
   voted: boolean;
+  inferredGender?: string;
 }
 
 export interface ExtractionStats {
@@ -29,4 +30,11 @@ export interface ProcessingError {
   details?: string;
 }
 
-export type AiProvider = 'GEMINI' | 'OPENAI';
+export type AiProvider = 'GEMINI' | 'OPENAI' | 'PERPLEXITY';
+
+export interface ProcessedFile {
+  name: string;
+  size: number;
+  processedAt: string; // ISO Date
+  recordCount: number;
+}
